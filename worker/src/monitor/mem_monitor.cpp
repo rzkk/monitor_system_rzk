@@ -3,7 +3,7 @@
 
 namespace monitor {
 static constexpr float KBToGB = 1000 * 1000;
-
+//内存监控器主要负责读取 /proc/meminfo，解析内存信息。
 void MemMonitor::UpdateOnce(monitor::proto::MonitorInfo* monitor_info) {
   ReadFile mem_file("/proc/meminfo");
   struct MenInfo mem_info;

@@ -35,7 +35,7 @@
 /* 将纳秒转换为 jiffies（clock_t）- 内联实现 */
 static inline u64 nsec_to_jiffies(u64 nsec)
 {
-    return div_u64(nsec, NSEC_PER_SEC / HZ);
+    return div_u64(nsec, NSEC_PER_SEC / HZ); //HZ 是内核时钟频率配置,例如 HZ 为 100，传统时钟节拍对应的频率就是每秒 100 次。
 }
 
 MODULE_LICENSE("GPL");
@@ -74,6 +74,8 @@ static ktime_t timer_interval;               /* 定时器间隔 */
 /*
  * 获取 CPU 空闲时间
  * 需要考虑 NO_HZ 模式下的空闲时间统计
+ * 因为 Linux 存在 NO_HZ，也就是 tickless 相关机制 ， 某些情况下 传统时钟节拍统计可能无法直接反映完整的空闲时间
+ * 所以 代码优先使用相应接口获取时间，如果返回无效标记 -1ULL，就回退到内核 CPU 统计字段
  */
 static u64 cpu_stat_get_idle_time(int cpu)
 {
@@ -127,20 +129,26 @@ static void update_cpu_stats(void)
     int idx = 0;
     struct kernel_cpustat *kcs;
 
+    // // /遍历每个 CPU 核心，从内核统计结构中读取各个状态的累计时间。
+    //for_each_possible_cpu : Linux 内核提供的 CPU 遍历宏。作用是遍历系统中所有可能存在的 CPU 编号。
     for_each_possible_cpu(cpu) {
         if (idx >= MAX_CPUS)
             break;
-
-        kcs = &kcpustat_cpu(cpu);
+        // Linux 内核中 用于获取指定 CPU 统计数据的接口。 
+        // 返回 对应 CPU 的 kernel_cpustat 统计结构。
+        kcs = &kcpustat_cpu(cpu);  
 
         snprintf(cpu_stat_data[idx].cpu_name, 
                  sizeof(cpu_stat_data[idx].cpu_name), 
                  "cpu%d", cpu);
 
         /* 读取各类 CPU 时间统计（单位：纳秒转换为 jiffies） */
-        cpu_stat_data[idx].user = nsec_to_jiffies(kcs->cpustat[CPUTIME_USER]);
+        //Jiffies 是 Linux 内核用于表示  时钟节拍累计值  的时间计数概念。
+        //它通常用于表示系统运行时间、进程运行时间等。
+        cpu_stat_data[idx].user = nsec_to_jiffies(kcs->cpustat[CPUTIME_USER]); //就是该 CPU 的用户态累计时间。
         cpu_stat_data[idx].nice = nsec_to_jiffies(kcs->cpustat[CPUTIME_NICE]);
         cpu_stat_data[idx].system = nsec_to_jiffies(kcs->cpustat[CPUTIME_SYSTEM]);
+        // idle 和 iowait 单独处理 
         cpu_stat_data[idx].idle = cpu_stat_get_idle_time(cpu);
         cpu_stat_data[idx].iowait = cpu_stat_get_iowait_time(cpu);
         cpu_stat_data[idx].irq = nsec_to_jiffies(kcs->cpustat[CPUTIME_IRQ]);
@@ -158,9 +166,13 @@ static void update_cpu_stats(void)
     }
 }
 
-/*
+/* 这段代码是整个内核模块的定时采集机制。
  * 高精度定时器回调函数
  * 每秒触发一次，更新 CPU 状态统计数据
+ * hrtimer:  是 Linux 内核提供的高精度定时器机制, 允许内核任务在指定时间点触发回调函数, 可以用于对定时精度要求较高的场景
+ * 
+ * 这个模块实际上会独立于 Worker 的推送线程，每秒更新一次 CPU 统计数据。
+ * 意味着内核模块持续刷新原始累计数据，而 Worker 按照自己的周期读取并计算变化率。
  */
 static enum hrtimer_restart timer_callback(struct hrtimer *timer)
 {
@@ -189,8 +201,12 @@ static int cpu_stat_release(struct inode *inode, struct file *file)
     return 0;
 }
 
-/*
+/* 
  * mmap 回调 - 将内核数据映射到用户空间
+ // ? 
+ vm_area_struct {
+ 
+ }
  */
 static int cpu_stat_mmap(struct file *file, struct vm_area_struct *vma)
 {
@@ -211,7 +227,11 @@ static int cpu_stat_mmap(struct file *file, struct vm_area_struct *vma)
     /* 获取物理页帧号 */
     pfn = page_to_pfn(virt_to_page(cpu_stat_data));
 
-    /* 建立映射 */
+    /* 建立映射 负责将指定的物理页帧映射到用户进程的虚拟地址空间。*/
+    /**
+     * 传统 read 方式通常涉及内核向用户空间复制数据，而 mmap 允许双方访问同一组映射的物理页，避免了这条显式的数据复制路径。
+     * mmap 并不意味着整个系统完全没有数据复制，也不意味着自动保证并发读写一致性。
+     */
     ret = remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
     if (ret) {
         pr_err("%s: remap_pfn_range failed: %d\n", DEVICE_NAME, ret);
@@ -247,7 +267,12 @@ static int __init cpu_stat_collector_init(void)
 
     pr_info("%s: detected %d CPUs\n", DEVICE_NAME, num_cpus);
 
-    /* 分配共享内存 - 使用 PAGE_SIZE 对齐以支持 mmap */
+    /* 内核数据 分配共享内存 - 使用 PAGE_SIZE 对齐以支持 mmap */
+    /**__get_free_pages ： Linux 内核提供的页分配接口， 用于分配一组连续的物理页
+     *            GFP_KERNEL ：  允许在适当条件下进行阻塞式内存分配。
+     *            __GFP_ZERO ：  分配时将内存初始化为零
+     * 页分配 ： 后续要通过 mmap 将这块内存映射给用户空间。内核页分配能够提供适合这种映射方式的连续物理页区域。
+     */
     data_size = PAGE_ALIGN(sizeof(struct cpu_stat) * MAX_CPUS);
     cpu_stat_data = (struct cpu_stat *)__get_free_pages(GFP_KERNEL | __GFP_ZERO,
                                                         get_order(data_size));
@@ -259,13 +284,15 @@ static int __init cpu_stat_collector_init(void)
     pr_info("%s: allocated %lu bytes for data\n", DEVICE_NAME, data_size);
 
     /* 分配设备号 */
+    /**项目注册了一个字符设备：
+     * alloc_chrdev_region ： 这个函数动态分配设备号。
+     */
     ret = alloc_chrdev_region(&dev_num, 0, 1, DEVICE_NAME);
     if (ret < 0) {
         pr_err("%s: failed to allocate device number\n", DEVICE_NAME);
         goto err_free_mem;
     }
-
-    /* 初始化字符设备 */
+    /* 初始化并注册 字符设备 */
     cdev_init(&cpu_stat_cdev, &cpu_stat_fops);
     cpu_stat_cdev.owner = THIS_MODULE;
 
@@ -297,8 +324,15 @@ static int __init cpu_stat_collector_init(void)
 
     /* 初始化高精度定时器 */
     timer_interval = ktime_set(1, 0);  /* 1 秒 */
+    /**&update_timer : 	定时器对象
+     * CLOCK_MONOTONIC	使用单调时钟 , 系统墙上时间可能因为时间同步、手动修改等原因发生变化
+     *                  单调时钟适合用于计算时间间隔，不会因为系统时间回拨而倒退。    
+     * HRTIMER_MODE_REL	相对时间模式
+     * 
+     * 
+     */
     hrtimer_init(&update_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-    update_timer.function = timer_callback;
+    update_timer.function = timer_callback; // 设置定时器回调函数。
 
     /* 首次更新数据 */
     update_cpu_stats();

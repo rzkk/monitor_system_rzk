@@ -19,7 +19,7 @@ static bool ReadLoadFromProc(float* load1, float* load3, float* load15) {
     fclose(fp);
     return ret == 3;
 }
-
+//各个监控器不是返回一个独立的数据对象，而是将自己负责的指标直接写入同一个 MonitorInfo 对象。
 void CpuLoadMonitor::UpdateOnce(monitor::proto::MonitorInfo* monitor_info) {
     // 首先尝试从内核模块读取
     int fd = open("/dev/cpu_load_monitor", O_RDONLY);
@@ -30,8 +30,9 @@ void CpuLoadMonitor::UpdateOnce(monitor::proto::MonitorInfo* monitor_info) {
             struct cpu_load info;
             memcpy(&info, addr, load_size);
 
+            // 获取并修改 MonitorInfo 内部的 CPU 负载消息。
             auto cpu_load_msg = monitor_info->mutable_cpu_load();
-            cpu_load_msg->set_load_avg_1(info.load_avg_1);
+            cpu_load_msg->set_load_avg_1(info.load_avg_1); //设置对应字段的值。
             cpu_load_msg->set_load_avg_3(info.load_avg_3);
             cpu_load_msg->set_load_avg_15(info.load_avg_15);
 

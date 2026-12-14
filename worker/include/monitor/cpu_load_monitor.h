@@ -7,12 +7,12 @@
 
 namespace monitor {
 class CpuLoadMonitor : public MonitorInter {
- public:
+public:
   CpuLoadMonitor() {}
   void UpdateOnce(monitor::proto::MonitorInfo* monitor_info) override;
   void Stop() override {}
 
- private:
+private:
   float load_avg_1_;
   float load_avg_3_;
   float load_avg_15_;

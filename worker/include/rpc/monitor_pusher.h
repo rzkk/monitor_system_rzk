@@ -23,11 +23,11 @@ class MonitorPusher {
  public:
   /**
    * 构造函数
-   * @param manager_address 管理者服务器地址（如 "192.168.1.100:50051"）
+   * @param manager_address  管理者服务器地址（如 "192.168.1.100:50051"）
    * @param interval_seconds 推送间隔（秒），默认 10 秒
    */
-  explicit MonitorPusher(const std::string& manager_address,
-                         int interval_seconds = 10);
+  explicit MonitorPusher(const std::string& manager_address, int interval_seconds = 10 );
+
   ~MonitorPusher();
 
   // 启动推送线程

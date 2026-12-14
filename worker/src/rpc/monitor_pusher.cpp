@@ -5,18 +5,23 @@
 
 namespace monitor {
 
+//  - Channel：通信通道。
+//  - Stub：客户端 RPC 调用代理。
+//  - Server：服务端。
+//  - RPC：远程过程调用。
 MonitorPusher::MonitorPusher(const std::string& manager_address,
                              int interval_seconds)
     : manager_address_(manager_address),
       interval_seconds_(interval_seconds),
       running_(false) {
   // 创建 gRPC channel 和 stub
-  auto channel = grpc::CreateChannel(manager_address,
-                                     grpc::InsecureChannelCredentials());
+  //Channel 可以理解为客户端与远程服务之间的通信通道
+  auto channel = grpc::CreateChannel(manager_address,grpc::InsecureChannelCredentials());
+  //Stub 是由 Protobuf/gRPC 根据 .proto 文件生成的客户端代理对象。Worker 以后就可以通过 Stub 调用 Manager 提供的 RPC 接口。
   stub_ = monitor::proto::GrpcManager::NewStub(channel);
 
   // 创建指标采集器
-  collector_ = std::make_unique<MetricCollector>();
+  collector_ = std::make_unique<MetricCollector>();  //表示 MonitorPusher 独占一个 MetricCollector 对象。
 }
 
 MonitorPusher::~MonitorPusher() {
@@ -24,29 +29,32 @@ MonitorPusher::~MonitorPusher() {
 }
 
 void MonitorPusher::Start() {
-  if (running_) {
+  if (running_) {  //running_ :std::atomic_bool 类型 ，  表示系统现在是否已经在运行
     return;
   }
   running_ = true;
+  //新线程执行当前对象的 PushLoop() 成员函数。
   thread_ = std::make_unique<std::thread>(&MonitorPusher::PushLoop, this);
   std::cout << "MonitorPusher started, pushing to " << manager_address_
             << " every " << interval_seconds_ << " seconds" << std::endl;
 }
-
+// 
 void MonitorPusher::Stop() {
   running_ = false;
   if (thread_ && thread_->joinable()) {
     thread_->join();
   }
 }
-
+//循环执行的后台任务
 void MonitorPusher::PushLoop() {
+// 1  判断是否继续运行
   while (running_) {
-    if (!PushOnce()) {
-      std::cerr << "Failed to push monitor data to " << manager_address_
-                << std::endl;
+// 2 执行一次采集和推送
+    if (!PushOnce()) {    //PushOnce() 是实际完成工作的函数。
+      std::cerr << "Failed to push monitor data to " << manager_address_ << std::endl;
     }
-
+// 3 等待下一次推送 : 每次休眠后都会检查 running_  
+    // 问题： 每次推送耗时并没有从等待时间中扣除。所以实际采集周期大致是： T = T_{collect} + T_{rpc} + T_{interval}
     // 等待指定间隔
     for (int i = 0; i < interval_seconds_ && running_; ++i) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -54,8 +62,10 @@ void MonitorPusher::PushLoop() {
   }
 }
 
+// 一次完整推送的过程
 bool MonitorPusher::PushOnce() {
-  // 采集监控数据
+//step 1 :  采集监控数据
+  //创建一个 Protobuf 数据对象, 然后调用 MetricCollector, 调用 CPU、内存、磁盘、网络等不同监控器，将数据填充到 info 中。
   monitor::proto::MonitorInfo info;
   collector_->CollectAll(&info);
 
@@ -174,10 +184,12 @@ bool MonitorPusher::PushOnce() {
   
   std::cout << "========================================================\n" << std::endl;
 
-  // 推送数据
-  grpc::ClientContext context;
-  google::protobuf::Empty response;
+//step 2 :  通过 gRPC 推送
+  grpc::ClientContext context;       //ClientContext：当前 RPC 调用的上下文。
+  google::protobuf::Empty response;  //esponse：服务端返回的响应对象。
 
+  //Worker 主动调用 Manager 的 SetMonitorInfo 接口。Manager 接收到之后，就可以继续处理数据。
+  //这里使用的是同步 Unary RPC。 客户端调用后会等待这次 RPC 返回结果。
   grpc::Status status = stub_->SetMonitorInfo(&context, info, &response);
 
   if (status.ok()) {
